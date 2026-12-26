@@ -78,21 +78,26 @@ const eventSchema = new mongoose.Schema({
         default: "other"
     },
     startAt: {
-        type: Data,
+        type: Date,
         required: true
     },
     endAt: {
-        type: Data,
+        type: Date,
         required: true
     },
     registrationDeadline: {
-        type: Data,
+        type: Date,
         required: true
     },
     capacity: {
         type: Number,
         default: null,
         min : 1
+    },
+    fee: {
+        type: Number,
+        default : 0,
+        min : 0
     },
     registrationCount: {
         type: Number,

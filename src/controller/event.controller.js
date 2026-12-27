@@ -3,6 +3,7 @@ import { Event } from "../models/event.models.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { User } from "../models/user.models.js";
 
 // Helper to generate a URL-safe slug from title
 const generateSlug = (title) => {
@@ -242,6 +243,91 @@ const deleteEvent = asyncHandler(async (req, res) => {
         .json(new ApiResponse(200, null, "Event deleted successfully"));
 });
 
+// @route   POST /api/v1/events/:eventId/scanners
+// @access  Private (Organizer only)
+const addScanner = asyncHandler(async (req , res) => {
+    const {eventId} = req.params;
+    const {email} = req.body;
+    if (!mongoose.Types.ObjectId.isValid(eventId)) {
+        throw new ApiError(400, "Invalid event ID");
+    }
+    if(!email || typeof email !== "string" || !email.trim()){
+        throw new ApiError(400 , "provide scanner email");
+    }
+
+    const event = await Event.findById(eventId);
+    if(!event){
+        throw new ApiError(404 , "event not found");
+    }
+
+    if(event.organizerId.toString() !== req.user._id.toString()){
+        throw new ApiError(403 , "you are not authorized to manage scanner for this event");
+    }
+
+    const scannerUser = await User.findOne({email : email.trim().toLowerCase()});
+    if(!scannerUser){
+        throw new ApiError(404 , "user not found");
+    }
+
+    if(event.scanners.some((id) => id.toString() === scannerUser._id.toString())){
+        throw new ApiError(400 , "organizer already has scanner permission");
+    };
+
+    event.scanners.push(scannerUser._id);
+    await event.save({ validateBeforeSave : false});
+
+    const updatedScanner = await Event.findById(eventId)
+                           .populate("scanners" , "name email");
+    return res.status(200)
+    .json(
+        new ApiResponse(
+            200,
+            updatedScanner.scanners,
+            "scanner added successfully"
+        )
+    );
+});
+
+
+// @route   DELETE /api/v1/events/:eventId/scanners/:userId
+// @access  Private (Organizer only)
+const removeScanner = asyncHandler(async (req, res) => {
+    const { eventId, userId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(eventId) || !mongoose.Types.ObjectId.isValid(userId)) {
+        throw new ApiError(400, "Invalid event ID or user ID");
+    }
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+        throw new ApiError(404, "event not found");
+    }
+
+    if (event.organizerId.toString() !== req.user._id.toString()) {
+        throw new ApiError(403, "you are not authorized to manage scanner for this event");
+    }
+
+    const normalizedUserId = userId.toLowerCase();
+    const isScanner = event.scanners.some((id) => id.toString() === normalizedUserId);
+    if (!isScanner) {
+        throw new ApiError(404, "user is not a scanner for this event");
+    }
+
+    event.scanners = event.scanners.filter((id) => id.toString() !== normalizedUserId);
+    await event.save();
+
+    const updatedEvent = await Event.findById(eventId)
+        .populate("scanners", "name email");
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            updatedEvent.scanners,
+            "scanner removed successfully"
+        )
+    );
+});
+
 
 export {
   createEvent,
@@ -250,4 +336,6 @@ export {
   getMyEvents,
   updateEvent,
   deleteEvent,
+  addScanner,
+  removeScanner
 };

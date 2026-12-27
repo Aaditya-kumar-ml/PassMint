@@ -14,5 +14,7 @@ app.use("/api/v1/auth" , authRouter);
 app.use("/api/v1/events", eventRouter);
 app.use("/api/v1/registrations" , registrationRouter);
 
+import checkinRouter from "./routes/checkin.routes.js";
+app.use("/api/v1/checkins", checkinRouter);
 
 export {app};

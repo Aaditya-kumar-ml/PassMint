@@ -5,12 +5,14 @@ import { Registration } from "../models/registration.models.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { emailQueue } from "../queues/email.queue.js";
+
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const validateCustomAnswers = (customFields = [] , rawAnswers = {}) => {
     if(rawAnswers === null || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)){
-        throw new ApiError(400 , "custom answers must be an onject");
+        throw new ApiError(400 , "custom answers must be an object");
     }
 
     const cleanedAnswers = {};
@@ -39,7 +41,7 @@ const validateCustomAnswers = (customFields = [] , rawAnswers = {}) => {
             if(!EMAIL_REGEX.test(email)){
                 throw new ApiError(400 , `${field.label} must be a valid email`);
             }
-            cleanedAnswers[field.ket] = email;
+            cleanedAnswers[field.key] = email;
         }
         else if(field.type === "select"){
             const selected = String(rawVal).trim();
@@ -50,7 +52,7 @@ const validateCustomAnswers = (customFields = [] , rawAnswers = {}) => {
             cleanedAnswers[field.key] = selected;
         }
         else{
-            cleanedAnswers[field.key] = Stirng(rawVal).trim();
+            cleanedAnswers[field.key] = String(rawVal).trim();
         }
     }
 
@@ -82,7 +84,10 @@ const registerForEvent = asyncHandler(async (req , res) => {
 
     const cleanedAnswers = validateCustomAnswers(event.customFields, customAnswers);
 
-    const existingRegistration = await Registration.findById(req.user._id);
+    const existingRegistration = await Registration.findOne({
+        eventId,
+        userId : req.user._id,
+    });
     if(existingRegistration){
         throw new ApiError(409 , "You are already registered for this event");
     }
@@ -90,6 +95,7 @@ const registerForEvent = asyncHandler(async (req , res) => {
     const reservedEvent = await Event.findOneAndUpdate(
         {
             _id : eventId,
+            status: "published",
             registrationDeadline: { $gte : now},
             $or : [
                 { capacity : null },
@@ -97,7 +103,7 @@ const registerForEvent = asyncHandler(async (req , res) => {
             ]
         },
         { $inc : { registrationCount : 1 } },
-        { new : true }
+        { returnDocument : "after" }
     );
 
     if(!reservedEvent){
@@ -112,9 +118,9 @@ const registerForEvent = asyncHandler(async (req , res) => {
         scannedBy : null
     }));
 
-
+    let registration;
     try {
-        const registration = await Registration.create({
+        registration = await Registration.create({
             eventId,
             userId : req.user._id,
             customAnswers : cleanedAnswers,
@@ -128,8 +134,44 @@ const registerForEvent = asyncHandler(async (req , res) => {
             { $inc : { registrationCount : -1}}
         );
 
-        throw new ApiError(401 , error?.message || "you are registered already");
+        if (error?.code === 11000) {
+            throw new ApiError(409, "You are already registered for this event");
+        }
+        throw error;
+
     }
+
+    try {
+        await emailQueue.add(
+            "send-pass-email",
+            {
+                registrationId: registration._id.toString(),
+                to: req.user.email,
+                attendeeName: req.user.name,
+                eventTitle: reservedEvent.title,
+                venue: reservedEvent.venue,
+                startAt: reservedEvent.startAt,
+                qrToken: registration.qrToken,
+            },
+            {
+                jobId: `pass-email-${registration._id.toString()}`,
+                attempts: 3,
+                backoff: { type: "exponential", delay: 3000 },
+                removeOnComplete: 1000,
+                removeOnFail: 5000,
+            }
+        );
+    } catch (err) {
+        console.error("Failed to enqueue pass email:", err.message);
+    }
+
+    return res.status(201)
+    .json(
+        new ApiResponse(
+            201,
+            "registered for event successfully"
+        )
+    );
 });
 
 

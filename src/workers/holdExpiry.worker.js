@@ -2,7 +2,7 @@ import { Worker } from "bullmq";
 import { Registration } from "../models/registration.models.js";
 import { Event } from "../models/event.models.js";
 import { Order } from "../models/order.models.js";
-import { redisConnection } from "../config/redis.js"; // <-- match your email.worker.js import
+import { connection } from "../queue/email.queue.js";
 
 export const holdExpiryWorker = new Worker(
     "hold-expiry",

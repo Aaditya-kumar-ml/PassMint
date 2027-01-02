@@ -3,9 +3,15 @@ import cookieParser from "cookie-parser";
 import authRouter from "./routes/auth.routes.js";
 import eventRouter from "./routes/event.routes.js";
 import registrationRouter from "./routes/registration.routes.js";
-
+import { handleRazorpayWebhook } from "./controller/registration.controller.js";
 
 const app = express();
+
+app.post(
+    "/api/v1/payments/webhook",
+    express.raw({ type: "application/json" }),
+    handleRazorpayWebhook
+);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true, limit: "16kb" }));
 app.use(cookieParser());

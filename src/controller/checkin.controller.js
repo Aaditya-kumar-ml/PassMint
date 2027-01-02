@@ -62,6 +62,18 @@ const handleFailedScan = async ({
         (ent) => ent.key === normalizedCheckpoint
     );
 
+    if (existing.ticketStatus === "pending_payment") {
+        await CheckInLog.create({
+            eventId: event._id,
+            registrationId: existing._id,
+            checkpoint: normalizedCheckpoint,
+            scannedBy: scannerId,
+            result: "pending_payment",
+        });
+        throw new ApiError(409, "Payment for this ticket is still pending");
+    }
+
+
 
     if (entitlement?.status === "used") {
         await CheckInLog.create({

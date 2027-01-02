@@ -55,8 +55,13 @@ const registrationSchema = new mongoose.Schema(
     },
     ticketStatus: {
       type: String,
-      enum: ["active", "cancelled"],
+      enum: ["active", "cancelled" , "pending_payment"],
       default: "active",
+    },
+    paymentStatus: {
+      type: String,
+      enum: ["not_required", "pending", "paid", "failed"],
+      default: "not_required",
     },
     entitlements: {
       type: [entitlementSchema],

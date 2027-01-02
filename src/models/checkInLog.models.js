@@ -25,7 +25,7 @@ const checkInLogSchema = new mongoose.Schema(
     },
     result: {
       type: String,
-      enum: ["success", "already_used", "invalid", "wrong_event", "cancelled" , "try again"],
+      enum: ["success", "already_used", "invalid", "wrong_event", "cancelled" , "try again" , "pending_payment"],
       required: true,
     },
     scannedAt: {

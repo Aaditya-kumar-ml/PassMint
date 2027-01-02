@@ -55,13 +55,17 @@ const registrationSchema = new mongoose.Schema(
     },
     ticketStatus: {
       type: String,
-      enum: ["active", "cancelled" , "pending_payment"],
+      enum: ["active", "cancelled" , "pending_payment" , "expired"],
       default: "active",
     },
     paymentStatus: {
       type: String,
       enum: ["not_required", "pending", "paid", "failed"],
       default: "not_required",
+    },
+    holdExpiresAt:{
+      type: Date,
+      default: null
     },
     entitlements: {
       type: [entitlementSchema],
@@ -72,5 +76,6 @@ const registrationSchema = new mongoose.Schema(
 );
 
 registrationSchema.index({ eventId: 1, userId: 1 }, { unique: true });
+registrationSchema.index({ ticketStatus: 1, holdExpiresAt: 1 });
 
 export const Registration = mongoose.model("Registration", registrationSchema);

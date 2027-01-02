@@ -14,7 +14,8 @@ import { User } from "../models/user.models.js";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-
+import { enqueueHoldExpiry } from "../queues/holdExpiry.queue.js";
+const HOLD_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const enqueuePassEmail = async ({ registration, event, user }) => {
     try {
         await emailQueue.add(
@@ -118,71 +119,142 @@ const validateCustomAnswers = (customFields = [] , rawAnswers = {}) => {
 
     return cleanedAnswers;
 }
+
 // @route   POST /api/v1/events/:eventId/register
 // @access  Private
-const registerForEvent = asyncHandler(async (req , res) => {
+const registerForEvent = asyncHandler(async (req, res) => {
     const { eventId } = req.params;
     const { customAnswers = {} } = req.body ?? {};
 
-    if(!mongoose.Types.ObjectId.isValid(eventId)){
-        throw new ApiError(400 , "Invalid event Id");
+    if (!mongoose.Types.ObjectId.isValid(eventId)) {
+        throw new ApiError(400, "Invalid event Id");
     }
 
     const event = await Event.findById(eventId);
-    if(!event){
-        throw new ApiError(404 , "Event not found");
+    if (!event) {
+        throw new ApiError(404, "Event not found");
     }
 
-    if(event.status !== "published"){
-        throw new ApiError(400 , "event is not opened for registration");
+    if (event.status !== "published") {
+        throw new ApiError(400, "Event is not opened for registration");
     }
 
     const now = new Date();
-    if(now > event.registrationDeadline){
-        throw new ApiError(400 , "Registration deadline has passed");
+    if (now > event.registrationDeadline) {
+        throw new ApiError(400, "Registration deadline has passed");
     }
 
     const amountInPaise = Math.round((event.fee || 0) * 100);
     if (amountInPaise > 0 && amountInPaise < 100) {
         throw new ApiError(400, "Event fee must be at least ₹1 for online payment");
     }
+
     const cleanedAnswers = validateCustomAnswers(event.customFields, customAnswers);
 
     const existingRegistration = await Registration.findOne({
         eventId,
-        userId : req.user._id,
+        userId: req.user._id,
     });
-    if(existingRegistration){
-        if(existingRegistration.ticketStatus === "active"){
-            throw new ApiError(409 , "you are already registered for this event");
-        }
 
+    if (existingRegistration) {
+        if (existingRegistration.ticketStatus === "active") {
+            throw new ApiError(409, "You are already registered for this event");
+        }
 
         if (existingRegistration.ticketStatus === "cancelled") {
             throw new ApiError(409, "Your registration for this event was cancelled");
         }
-        existingRegistration.customAnswers = cleanedAnswers;
-        if (existingRegistration.paymentStatus === "failed") {
-            existingRegistration.paymentStatus = "pending";
+
+        const isHoldStillValid =
+            existingRegistration.ticketStatus === "pending_payment" &&
+            existingRegistration.holdExpiresAt &&
+            existingRegistration.holdExpiresAt > now;
+
+        // CASE A: Hold is still active -> reuse it and its open order
+        if (isHoldStillValid) {
+            existingRegistration.customAnswers = cleanedAnswers;
+            if (existingRegistration.paymentStatus === "failed") {
+                existingRegistration.paymentStatus = "pending";
+            }
+            await existingRegistration.save();
+
+            let order = await Order.findOne({
+                registrationId: existingRegistration._id,
+                status: "created",
+                amount: amountInPaise,
+            }).sort({ createdAt: -1 });
+
+            if (!order) {
+                order = await createRazorpayOrder({
+                    registration: existingRegistration,
+                    event,
+                    userId: req.user._id,
+                    amountInPaise,
+                });
+            }
+
+            return res.status(200).json(
+                new ApiResponse(
+                    200,
+                    {
+                        requiresPayment: true,
+                        registrationId: existingRegistration._id,
+                        key: process.env.RAZORPAY_KEY_ID,
+                        orderId: order.razorpayOrderId,
+                        amount: order.amount,
+                        currency: order.currency,
+                        eventTitle: event.title,
+                        holdExpiresAt: existingRegistration.holdExpiresAt,
+                    },
+                    "Payment order ready"
+                )
+            );
         }
+
+        // CASE B: Hold expired -> atomically re-reserve a seat and start a new 15-min hold
+        const reReservedEvent = await Event.findOneAndUpdate(
+            {
+                _id: eventId,
+                status: "published",
+                registrationDeadline: { $gte: now },
+                $or: [
+                    { capacity: null },
+                    { $expr: { $lt: ["$registrationCount", "$capacity"] } },
+                ],
+            },
+            { $inc: { registrationCount: 1 } },
+            { returnDocument: "after" }
+        );
+
+        if (!reReservedEvent) {
+            throw new ApiError(409, "Event is either full or registration is closed");
+        }
+
+        const newHoldExpiry = new Date(Date.now() + HOLD_DURATION_MS);
+
+        existingRegistration.customAnswers = cleanedAnswers;
+        existingRegistration.ticketStatus = "pending_payment";
+        existingRegistration.paymentStatus = "pending";
+        existingRegistration.holdExpiresAt = newHoldExpiry;
         await existingRegistration.save();
 
-        // Reuse an open order for the exact same amount so we don't spam Razorpay,
-        // or create a fresh Order doc if previous attempt failed or fee changed.
-        let order = await Order.findOne({
-            registrationId: existingRegistration._id,
-            status: "created",
-            amount: amountInPaise,
-        }).sort({ createdAt: -1 });
+        await Order.updateMany(
+            { registrationId: existingRegistration._id, status: "created" },
+            { $set: { status: "expired" } }
+        );
 
-        if (!order) {
-            order = await createRazorpayOrder({
-                registration: existingRegistration,
-                event,
-                userId: req.user._id,
-                amountInPaise,
-            });
-        }
+        const order = await createRazorpayOrder({
+            registration: existingRegistration,
+            event: reReservedEvent,
+            userId: req.user._id,
+            amountInPaise: Math.round((reReservedEvent.fee || 0) * 100),
+        });
+
+        await enqueueHoldExpiry({
+            registrationId: existingRegistration._id,
+            holdExpiresAt: newHoldExpiry,
+            delayMs: HOLD_DURATION_MS,
+        });
 
         return res.status(200).json(
             new ApiResponse(
@@ -194,40 +266,43 @@ const registerForEvent = asyncHandler(async (req , res) => {
                     orderId: order.razorpayOrderId,
                     amount: order.amount,
                     currency: order.currency,
-                    eventTitle: event.title,
+                    eventTitle: reReservedEvent.title,
+                    holdExpiresAt: newHoldExpiry,
                 },
-                "Payment order ready"
+                "New 15-minute hold created"
             )
         );
     }
 
+    // Brand new registration: atomically reserve a seat
     const reservedEvent = await Event.findOneAndUpdate(
         {
-            _id : eventId,
+            _id: eventId,
             status: "published",
-            registrationDeadline: { $gte : now},
-            $or : [
-                { capacity : null },
-                { $expr  : { $lt: ["$registrationCount" , "$capacity"]}}
-            ]
+            registrationDeadline: { $gte: now },
+            $or: [
+                { capacity: null },
+                { $expr: { $lt: ["$registrationCount", "$capacity"] } },
+            ],
         },
-        { $inc : { registrationCount : 1 } },
-        { returnDocument : "after" }
+        { $inc: { registrationCount: 1 } },
+        { returnDocument: "after" }
     );
 
-    if(!reservedEvent){
-        throw new ApiError(409, "Event is either full or registration is closed")
-    };
+    if (!reservedEvent) {
+        throw new ApiError(409, "Event is either full or registration is closed");
+    }
 
     const reservedAmountInPaise = Math.round((reservedEvent.fee || 0) * 100);
     const isPaid = reservedAmountInPaise > 0;
+    const holdExpiresAt = isPaid ? new Date(Date.now() + HOLD_DURATION_MS) : null;
     const qrToken = crypto.randomBytes(32).toString("hex");
     const entitlements = (reservedEvent.checkpoints || []).map((obj) => ({
-        key : obj.key,
-        label : obj.label,
+        key: obj.key,
+        label: obj.label,
         status: "active",
-        scannedAt : null,
-        scannedBy : null
+        scannedAt: null,
+        scannedBy: null,
     }));
 
     let registration;
@@ -239,19 +314,16 @@ const registerForEvent = asyncHandler(async (req , res) => {
             qrToken,
             ticketStatus: isPaid ? "pending_payment" : "active",
             paymentStatus: isPaid ? "pending" : "not_required",
+            holdExpiresAt,
             entitlements,
         });
     } catch (error) {
-        await Event.findByIdAndUpdate(
-            eventId,
-            { $inc : { registrationCount : -1}}
-        );
+        await Event.findByIdAndUpdate(eventId, { $inc: { registrationCount: -1 } });
 
         if (error?.code === 11000) {
             throw new ApiError(409, "You are already registered for this event");
         }
         throw error;
-
     }
 
     if (!isPaid) {
@@ -270,11 +342,10 @@ const registerForEvent = asyncHandler(async (req , res) => {
                     ticketStatus: registration.ticketStatus,
                     paymentStatus: registration.paymentStatus,
                 },
-                "registered for event successfully"
+                "Registered for event successfully"
             )
         );
     }
-
 
     let order;
     try {
@@ -290,6 +361,12 @@ const registerForEvent = asyncHandler(async (req , res) => {
         throw err;
     }
 
+    await enqueueHoldExpiry({
+        registrationId: registration._id,
+        holdExpiresAt,
+        delayMs: HOLD_DURATION_MS,
+    });
+
     return res.status(201).json(
         new ApiResponse(
             201,
@@ -301,11 +378,13 @@ const registerForEvent = asyncHandler(async (req , res) => {
                 amount: order.amount,
                 currency: order.currency,
                 eventTitle: reservedEvent.title,
+                holdExpiresAt,
             },
             "Payment order created successfully"
         )
     );
 });
+
 
 
 // @route   POST /api/v1/registrations/verify-payment
@@ -398,6 +477,14 @@ const verifyPayment = asyncHandler(async (req, res) => {
             );
         }
 
+        if (existingRegistration.ticketStatus === "expired") {
+            throw new ApiError(
+                409,
+                "Your 15-minute hold expired before payment completed. Please contact support for a refund."
+            );
+        }
+
+
         // If updatedOrder is non-null here, a DIFFERENT Order already activated this ticket
         if (updatedOrder) {
             console.warn(
@@ -430,7 +517,7 @@ const verifyPayment = asyncHandler(async (req, res) => {
             user: req.user,
         });
     }
-
+    
     return res.status(200).json(
         new ApiResponse(
             200,

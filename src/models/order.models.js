@@ -48,7 +48,7 @@ const orderSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["created", "paid", "failed"],
+      enum: ["created", "paid", "failed" , "expired"],
       default: "created",
     },
     paidAt: {
